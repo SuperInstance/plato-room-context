@@ -2,19 +2,6 @@
 //!
 //! Context window manager for PLATO rooms. Token budgets, eviction policies,
 //! priority stacking, and sliding window management.
-//!
-//! ## Why Rust
-//!
-//! Context management is called on every message in every room. It must be:
-//! - Fast: <0.1ms per context update
-//! - Predictable: no GC pauses mid-conversation
-//! - Memory-efficient: thousands of concurrent rooms
-//!
-//! | Metric | Python (dict + deque) | Rust (VecDeque + struct) |
-//!|--------|----------------------|--------------------------|
-//! | Update 1000 contexts | ~8ms | ~0.5ms |
-//! | Memory per context | ~300 bytes | ~80 bytes |
-//! | 10K concurrent rooms | ~3MB | ~800KB |
 
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -47,10 +34,10 @@ pub enum EntryType {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum EvictionPolicy {
     FIFO,          // oldest first
-    LRU,           // least recently used first
+    LRU,           // same as FIFO: entry access is not tracked
     Priority,      // lowest priority first
     Importance,    // lowest importance first
-    SlidingWindow, // keep last N tokens
+    SlidingWindow, // same as FIFO: entry access is not tracked
     Hybrid,        // weighted combination
 }
 
@@ -198,17 +185,14 @@ impl RoomContext {
             total,
             max: self.config.max_tokens,
             available: self.config.max_tokens.saturating_sub(total),
-            utilization: if self.config.max_tokens == 0 {
-                0.0
-            } else {
-                total as f64 / self.config.max_tokens as f64
-            },
+            // A limit of 0 is counted as 1, so content never reads as unused.
+            utilization: total as f64 / self.config.max_tokens.max(1) as f64,
         }
     }
 
     /// Trim to exact token count.
     pub fn trim_to(&mut self, target_tokens: usize) -> usize {
-        let target = target_tokens.max(self.config.min_entries * 10);
+        let target = target_tokens;
         while self.system_tokens + self.user_tokens > target
             && self.entries.len() > self.config.min_entries
         {
@@ -373,23 +357,30 @@ impl RoomContext {
     fn effective_importance(&self, idx: usize, now: f64) -> f64 {
         let entry = &self.entries[idx];
         let age = (now - entry.created_at).max(0.0);
-        let decay = self.config.importance_decay.clamp(0.0, 1.0);
+        let decay = if self.config.importance_decay.is_nan() {
+            1.0
+        } else {
+            self.config.importance_decay.clamp(0.0, 1.0)
+        };
         entry.importance * decay.powf(age)
     }
 
-    /// Score used by the hybrid policy: lower score == evicted first.
-    ///
-    /// Least important, lowest priority class and oldest entries score lowest.
-    /// The age term uses the age of the entry instead of its absolute
-    /// timestamp, otherwise the epoch offset dwarfs priority and importance.
+    /// Priority decides first; importance, then age, order entries of one priority.
     fn hybrid_score(&self, idx: usize, now: f64) -> f64 {
         let entry = &self.entries[idx];
         let age = (now - entry.created_at).max(0.0);
-        self.effective_importance(idx, now) * 50.0 - entry.priority as f64 * 10.0 - age * 0.3
+        // Importance and age together span less than one priority step (100).
+        self.effective_importance(idx, now) * 50.0
+            - f64::from(entry.priority) * 100.0
+            - age / (age + 3600.0) * 30.0
     }
 
     fn estimate_tokens(&self, text: &str) -> usize {
-        let chars_per_token = self.config.chars_per_token.max(1.0);
+        let chars_per_token = if self.config.chars_per_token.is_finite() {
+            self.config.chars_per_token.max(1.0)
+        } else {
+            1.0
+        };
         (text.chars().count() as f64 / chars_per_token).ceil() as usize
     }
 
@@ -875,5 +866,51 @@ mod tests {
         assert_eq!(systems, 1);
         assert!(has(&ctx, "system"));
         assert!(ctx.token_usage().total <= 40);
+    }
+
+    fn small(max: usize, chars_per_token: f64) -> RoomContext {
+        RoomContext::new(ContextConfig {
+            max_tokens: max,
+            reserved_system_tokens: 0,
+            min_entries: 0,
+            chars_per_token,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn age_does_not_outrank_priority() {
+        for age in [600.0, 3600.0, 1e9] {
+            let mut ctx = small(2, 4.0);
+            ctx.add("rule", "abcd", EntryType::Instruction, 1, 0.0);
+            ctx.entries[0].created_at -= age;
+            ctx.add_tile("junk", "abcd", 1.0);
+            ctx.add_tile("junk2", "abcd", 1.0);
+            assert!(has(&ctx, "rule"), "age {age}: {:?}", ids(&ctx));
+        }
+    }
+
+    #[test]
+    fn infinite_chars_per_token_does_not_empty_the_budget() {
+        let mut ctx = small(10, f64::INFINITY);
+        assert_eq!(ctx.add_user("a", "abcd"), 4);
+    }
+
+    #[test]
+    fn trim_goes_to_the_target_and_cannot_overflow() {
+        let mut ctx = small(100, 1.0);
+        for i in 0..5 {
+            ctx.add_user(&i.to_string(), "abcd");
+        }
+        assert_eq!(ctx.trim_to(0), 0);
+        ctx.config.min_entries = usize::MAX;
+        ctx.trim_to(0);
+    }
+
+    #[test]
+    fn a_full_context_of_no_size_is_not_unused() {
+        let mut ctx = small(0, 1.0);
+        ctx.add_system("abcd");
+        assert!(ctx.token_usage().utilization >= 1.0);
     }
 }
