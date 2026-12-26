@@ -1,0 +1,28 @@
+# The fleet's own CI-bypass detector, run on every pull request.
+#
+# SuperInstance/plato-room-code-review ships the check that names this class of defect
+# correctly (`ci_bypass`: `|| true`, `continue-on-error: true`, `set +e`).
+#
+# The detector is used as a composite action. The repository ships an action.yml, so
+# the job below calls it directly. The detector has no third-party dependencies, so the
+# action runs it from source: nothing is installed, and the action does not depend on
+# plato-core being on PyPI.
+name: PLATO Code Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read          # read-only: `--once` fetches the diff and prints, it writes nothing
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run the detector
+        uses: SuperInstance/plato-room-code-review@main
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
